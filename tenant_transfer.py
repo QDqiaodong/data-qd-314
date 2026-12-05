@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
@@ -648,3 +649,517 @@ class LiveTransfer:
             sdb.execute('UPDATE _transfer_registry SET state=? WHERE tenant=?', ('switched', tenant))
         self._notify('switch', ready_revision)
         return 'target'
+
+
+# ===========================================================================
+# Shared-backend group admission and safe drain
+# ===========================================================================
+#
+# The pool's durable work-identity state lives in the Catalog SQLite file
+# alongside the published graph (tables prefixed ``_pool_``), so a fresh
+# process that rebuilds ``BackendPool(Catalog(path), gate)`` sees every
+# recorded identity, confirmed lease and drain fence.  Quota occupancy itself
+# is committed independently by the caller-supplied ``gate``; the pool never
+# asks the gate to participate in a Catalog transaction.
+
+MAX_WORK_IDENTITIES = 512
+MAX_ACTIVE_WORK_IDENTITIES = 128
+MAX_POOL_SLOTS = 16
+MAX_PATHS_PER_SLOT = 8
+MAX_PLAN_ROUNDS = 3
+
+POOL_STATE_TRYING = 'trying'        # an admit call is processing this identity
+POOL_STATE_OPEN = 'open'            # recorded, never leased; same params may retry
+POOL_STATE_LEASED = 'leased'         # a group lease is confirmed and held
+POOL_STATE_RELEASING = 'releasing'   # release intent persisted, drops in flight
+POOL_STATE_RELEASED = 'released'    # terminal: identity can never admit again
+
+
+class BackendPool:
+    """Acquire whole groups of backend connection leases and drain backends.
+
+    ``catalog`` is the :class:`Catalog` holding the published tenant graph.
+    ``gate`` is the cross-process backend quota adapter implementing
+    ``available/usage/holdings/take/drop/close``.  One pool is paired with
+    one gate (one physical backend group); both the Catalog file and the
+    gate's own state file may be reopened by independent processes.
+    """
+
+    def __init__(self, catalog, gate):
+        if not isinstance(catalog, Catalog):
+            raise ValueError('catalog must be a Catalog instance')
+        required = ('available', 'usage', 'holdings', 'take', 'drop', 'close')
+        if gate is None or not all(callable(getattr(gate, name, None)) for name in required):
+            raise ValueError('gate must implement available/usage/holdings/take/drop/close')
+        self.catalog = catalog
+        self.gate = gate
+        with catalog._connect(write=True) as db:
+            self._ensure_pool_schema(db)
+
+    @staticmethod
+    def _ensure_pool_schema(db):
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _pool_requests ('
+            'tenant TEXT NOT NULL, request_id TEXT NOT NULL, '
+            'groups_json TEXT NOT NULL, state TEXT NOT NULL, '
+            'token TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, '
+            'result_json TEXT, PRIMARY KEY (tenant, request_id))')
+        # One row per confirmed connection slot.  The token is the unique
+        # attempt identifier handed to the gate for every take/drop triple.
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _pool_leases ('
+            'tenant TEXT NOT NULL, request_id TEXT NOT NULL, slot INTEGER NOT NULL, '
+            'target TEXT NOT NULL, token TEXT NOT NULL, '
+            'PRIMARY KEY (tenant, request_id, slot))')
+        # Durable drain fence.  A row exists once drain() has started and is
+        # never removed (the close is irreversible for this problem).
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _pool_drains ('
+            'target TEXT PRIMARY KEY, closed INTEGER NOT NULL DEFAULT 0)')
+
+    # ------------------------------------------------------------------ input
+    @staticmethod
+    def _validate_identity(tenant, request_id):
+        if not _is_text(tenant):
+            raise ValueError('tenant must be a 1..256 character string')
+        if not _is_text(request_id):
+            raise ValueError('request_id must be a 1..256 character string')
+
+    @staticmethod
+    def _validate_groups(groups):
+        if not isinstance(groups, tuple) or not 1 <= len(groups) <= MAX_POOL_SLOTS:
+            raise ValueError('groups must be a tuple of 1..%d slot tuples' % MAX_POOL_SLOTS)
+        normalized = []
+        for slot in groups:
+            if not isinstance(slot, tuple) or not 1 <= len(slot) <= MAX_PATHS_PER_SLOT:
+                raise ValueError('each slot must be a tuple of 1..%d candidate paths'
+                                 % MAX_PATHS_PER_SLOT)
+            paths = []
+            for path in slot:
+                if not _is_text(path):
+                    raise ValueError('candidate paths must be 1..256 character strings')
+                paths.append(path)
+            normalized.append(tuple(paths))
+        return tuple(normalized)
+
+    @staticmethod
+    def _groups_key(normalized):
+        return json.dumps(normalized, separators=(',', ':'), ensure_ascii=True)
+
+    @staticmethod
+    def _new_token():
+        return 'bp-' + uuid.uuid4().hex
+
+    # ------------------------------------------------------------- resolution
+    def _resolve_options(self, tenant, groups):
+        """Resolve every candidate from one committed tenant graph read.
+
+        Returns one tuple per slot containing the distinct catalog targets in
+        the slot's input order.  Missing paths and empty targets are dropped;
+        targets that are not open gate backends are filtered by the planner
+        via ``gate.available()``.
+        """
+        with self.catalog._connect() as db:
+            if db.execute('SELECT 1 FROM tenants WHERE id=?', (tenant,)).fetchone() is None:
+                raise KeyError(tenant)
+            graph = db.execute(
+                'SELECT r.path, s.target FROM routes r '
+                'JOIN services s ON r.tenant = s.tenant AND r.service = s.name '
+                'WHERE r.tenant = ?', (tenant,)).fetchall()
+        target_by_path = {}
+        for path, target in graph:
+            target_by_path.setdefault(path, target)
+        options = []
+        for slot in groups:
+            unique_targets = []
+            seen = set()
+            for path in slot:
+                target = target_by_path.get(path)
+                if not isinstance(target, str) or not target or target in seen:
+                    continue
+                seen.add(target)
+                unique_targets.append(target)
+            options.append(tuple(unique_targets))
+        return tuple(options)
+
+    def _configured_targets(self, db):
+        return {row[0] for row in db.execute(
+            'SELECT DISTINCT target FROM services WHERE target IS NOT NULL')}
+
+    # ----------------------------------------------------------------- admit
+    def admit(self, tenant, request_id, groups):
+        """Acquire the whole group of leases.
+
+        Returns the target tuple in slot order, the persisted original result
+        on identical retry, or ``None`` when no complete allocation exists.
+        Raises :class:`Conflict` for identity/capacity-state violations and
+        :class:`ValueError` for malformed input.  Backend I/O errors from the
+        gate are propagated unchanged and may be repaired with :meth:`recover`.
+        """
+        self._validate_identity(tenant, request_id)
+        normalized = self._validate_groups(groups)
+        options = self._resolve_options(tenant, normalized)
+        groups_key = self._groups_key(normalized)
+        claim = self._claim_request(tenant, request_id, groups_key)
+        if claim[0] == 'replay':
+            return claim[1]
+        return self._run_admit(tenant, request_id, options, claim[1])
+
+    def _claim_request(self, tenant, request_id, groups_key):
+        """Durably record the identity and claim this processing attempt.
+
+        Returns ``('replay', result_tuple)`` for an already confirmed lease or
+        ``('started', token)`` when this call owns a fresh ``trying`` attempt.
+        """
+        with self.catalog._connect(write=True) as db:
+            self._ensure_pool_schema(db)
+            row = db.execute(
+                'SELECT groups_json, state, token, result_json, attempt '
+                'FROM _pool_requests WHERE tenant=? AND request_id=?',
+                (tenant, request_id)).fetchone()
+            if row is not None:
+                stored_groups, state, token, result_json, attempt = row
+                if stored_groups != groups_key:
+                    raise Conflict(
+                        'work identity %r was already recorded with different groups'
+                        % ((tenant, request_id),))
+                if state == POOL_STATE_LEASED:
+                    return ('replay', tuple(json.loads(result_json)))
+                if state == POOL_STATE_RELEASED:
+                    raise Conflict(
+                        'work identity %r has already ended and cannot be admitted again'
+                        % ((tenant, request_id),))
+                if state in (POOL_STATE_TRYING, POOL_STATE_RELEASING):
+                    raise Conflict(
+                        'work identity %r is already being processed'
+                        % ((tenant, request_id),))
+                if state == POOL_STATE_OPEN:
+                    active = db.execute(
+                        'SELECT COUNT(*) FROM _pool_requests WHERE state IN (?,?,?)',
+                        (POOL_STATE_TRYING, POOL_STATE_LEASED, POOL_STATE_RELEASING)).fetchone()[0]
+                    if active >= MAX_ACTIVE_WORK_IDENTITIES:
+                        raise Conflict('at most %d work identities may hold leases or be in progress'
+                                       % MAX_ACTIVE_WORK_IDENTITIES)
+                    attempt = int(attempt) + 1
+                    token = self._new_token()
+                    db.execute(
+                        'UPDATE _pool_requests SET state=?, token=?, attempt=? '
+                        'WHERE tenant=? AND request_id=?',
+                        (POOL_STATE_TRYING, token, attempt, tenant, request_id))
+                    return ('started', token)
+                raise Conflict('unknown pool request state %r' % (state,))
+
+            total = db.execute('SELECT COUNT(*) FROM _pool_requests').fetchone()[0]
+            if total >= MAX_WORK_IDENTITIES:
+                raise Conflict('at most %d distinct work identities are supported'
+                               % MAX_WORK_IDENTITIES)
+            active = db.execute(
+                'SELECT COUNT(*) FROM _pool_requests WHERE state IN (?,?,?)',
+                (POOL_STATE_TRYING, POOL_STATE_LEASED, POOL_STATE_RELEASING)).fetchone()[0]
+            if active >= MAX_ACTIVE_WORK_IDENTITIES:
+                raise Conflict('at most %d work identities may hold leases or be in progress'
+                               % MAX_ACTIVE_WORK_IDENTITIES)
+            token = self._new_token()
+            db.execute(
+                'INSERT INTO _pool_requests '
+                '(tenant, request_id, groups_json, state, token, attempt, result_json) '
+                'VALUES (?,?,?,?,?,?,NULL)',
+                (tenant, request_id, groups_key, POOL_STATE_TRYING, token, 1))
+            return ('started', token)
+
+    @staticmethod
+    def _solve_assignment(options, available):
+        """Find a complete slot->target assignment under per-target free quota.
+
+        Candidates have no priority: targets are expanded into ``free``
+        indistinguishable capacity units and a classic augmenting-path Kuhn
+        matching proves feasibility.  Returns the target tuple in slot order
+        or ``None`` when the whole group cannot be placed.
+        """
+        units_by_target = {}
+        unit_target = []
+        for target, free in available.items():
+            try:
+                capacity = int(free)
+            except (TypeError, ValueError):
+                capacity = 0
+            if capacity < 0:
+                capacity = 0
+            # The problem bounds physical capacity to 1..16; the clamp only
+            # keeps a misbehaving adapter from exploding the matching graph.
+            capacity = min(capacity, 1024)
+            units = []
+            for _ in range(capacity):
+                uid = len(unit_target)
+                unit_target.append(target)
+                units.append(uid)
+            units_by_target[target] = units
+
+        match_unit = {}  # capacity unit id -> slot currently bound to it
+
+        def augment(slot, seen):
+            for target in options[slot]:
+                for uid in units_by_target.get(target, ()):
+                    if uid in seen:
+                        continue
+                    seen.add(uid)
+                    occupied_slot = match_unit.get(uid)
+                    if occupied_slot is None or augment(occupied_slot, seen):
+                        match_unit[uid] = slot
+                        return True
+            return False
+
+        for slot in range(len(options)):
+            if not augment(slot, set()):
+                return None
+        assignment = [None] * len(options)
+        for uid, slot in match_unit.items():
+            assignment[slot] = unit_target[uid]
+        if any(target is None for target in assignment):
+            return None
+        return tuple(assignment)
+
+    def _run_admit(self, tenant, request_id, options, token):
+        for _ in range(MAX_PLAN_ROUNDS):
+            available = self.gate.available()
+            plan = self._solve_assignment(options, available)
+            if plan is None:
+                # Structural infeasibility (missing/closed/full targets): the
+                # attempt holds nothing, so the identity stays retryable.
+                self._set_attempt_state(tenant, request_id, token, POOL_STATE_OPEN)
+                return None
+
+            acquired = []
+            take_refused = False
+            for slot, target in enumerate(plan):
+                if self.gate.take(token, slot, target):
+                    acquired.append((slot, target))
+                    continue
+                take_refused = True
+                break
+
+            if not take_refused:
+                outcome = self._confirm_lease(tenant, request_id, plan, token)
+                if outcome == 'leased':
+                    return tuple(plan)
+                # The drain fence (or lost ownership) rejected confirmation.
+                # Undo every occupancy this attempt actually obtained so the
+                # request leaves nothing behind.
+                self._drop_acquired(token, acquired)
+                self._set_attempt_state(tenant, request_id, token, POOL_STATE_OPEN)
+                if outcome == 'drained':
+                    return None
+                raise Conflict(
+                    'admit state for %r changed concurrently; retry the same work identity'
+                    % ((tenant, request_id),))
+
+            # A take was refused because quota/close changed between planning
+            # and the write.  Release what this attempt already grabbed and
+            # re-plan against the freshly committed backend state.
+            self._drop_acquired(token, acquired)
+
+        self._set_attempt_state(tenant, request_id, token, POOL_STATE_OPEN)
+        raise Conflict('backend quota changed while admitting %r; retry the same work identity'
+                       % ((tenant, request_id),))
+
+    def _confirm_lease(self, tenant, request_id, plan, token):
+        """Persist the confirmed lease after the drain fence check.
+
+        Returns ``'leased'`` on success, ``'drained'`` when a selected target
+        has been closed (directly on the gate or via :meth:`drain`), or
+        ``'lost'`` if this process no longer owns the attempt row.
+        """
+        # Fast gate-level fence: a closed backend disappears from available().
+        available = self.gate.available()
+        if any(target not in available for target in plan):
+            return 'drained'
+
+        # The Catalog write lock serializes this confirmation against the
+        # drain marker insert, giving a single linearization point for the
+        # "closed before confirm" overlap.
+        with self.catalog._connect(write=True) as db:
+            self._ensure_pool_schema(db)
+            drained = {row[0] for row in db.execute('SELECT target FROM _pool_drains')}
+            if any(target in drained for target in plan):
+                return 'drained'
+            row = db.execute(
+                'SELECT state, token FROM _pool_requests '
+                'WHERE tenant=? AND request_id=?', (tenant, request_id)).fetchone()
+            if row is None or row[0] != POOL_STATE_TRYING or row[1] != token:
+                return 'lost'
+            result_json = json.dumps(list(plan), separators=(',', ':'), ensure_ascii=True)
+            db.execute(
+                'UPDATE _pool_requests SET state=?, result_json=? '
+                'WHERE tenant=? AND request_id=?',
+                (POOL_STATE_LEASED, result_json, tenant, request_id))
+            db.executemany(
+                'INSERT INTO _pool_leases '
+                '(tenant, request_id, slot, target, token) VALUES (?,?,?,?,?) '
+                'ON CONFLICT(tenant, request_id, slot) DO UPDATE SET '
+                'target=excluded.target, token=excluded.token',
+                [(tenant, request_id, slot, target, token)
+                 for slot, target in enumerate(plan)])
+        return 'leased'
+
+    def _set_attempt_state(self, tenant, request_id, token, state):
+        with self.catalog._connect(write=True) as db:
+            db.execute(
+                'UPDATE _pool_requests SET state=?, result_json=NULL '
+                'WHERE tenant=? AND request_id=? AND token=?',
+                (state, tenant, request_id, token))
+
+    def _drop_acquired(self, token, acquired):
+        for slot, target in reversed(acquired):
+            # drop is idempotent and missing triples are no-ops in the gate.
+            self.gate.drop(token, slot, target)
+
+    # ---------------------------------------------------------------- release
+    def release(self, tenant, request_id):
+        """End the lease of one work identity.
+
+        Returns ``True`` for the call that completes the first durable release
+        and ``False`` for a replay, an already-ended identity or one that never
+        held a lease.  A crash between the release intent and the final commit
+        is completed by a retry or by :meth:`recover`.
+        """
+        self._validate_identity(tenant, request_id)
+        with self.catalog._connect(write=True) as db:
+            row = db.execute(
+                'SELECT state FROM _pool_requests WHERE tenant=? AND request_id=?',
+                (tenant, request_id)).fetchone()
+            if row is None:
+                return False
+            state = row[0]
+            if state in (POOL_STATE_OPEN, POOL_STATE_TRYING, POOL_STATE_RELEASED):
+                return False
+            if state == POOL_STATE_LEASED:
+                db.execute(
+                    'UPDATE _pool_requests SET state=? '
+                    'WHERE tenant=? AND request_id=? AND state=?',
+                    (POOL_STATE_RELEASING, tenant, request_id, POOL_STATE_LEASED))
+            bindings = db.execute(
+                'SELECT slot, target, token FROM _pool_leases '
+                'WHERE tenant=? AND request_id=? ORDER BY slot',
+                (tenant, request_id)).fetchall()
+
+        # All gate drops are committed independently; each is idempotent.
+        for slot, target, token in bindings:
+            self.gate.drop(token, slot, target)
+
+        with self.catalog._connect(write=True) as db:
+            cursor = db.execute(
+                'UPDATE _pool_requests SET state=? '
+                'WHERE tenant=? AND request_id=? AND state=?',
+                (POOL_STATE_RELEASED, tenant, request_id, POOL_STATE_RELEASING))
+            if cursor.rowcount == 0:
+                # Another caller (or recover) already finished the release.
+                return False
+            db.execute('DELETE FROM _pool_leases WHERE tenant=? AND request_id=?',
+                       (tenant, request_id))
+        return True
+
+    # ------------------------------------------------------------------ drain
+    def drain(self, target):
+        """Close one physical backend to new admissions and report its drain.
+
+        Returns ``'draining'`` while actual gate usage is non-zero and
+        ``'retired'`` once usage is zero and new takes are refused.  Repeated
+        calls re-observe the result; the close is irreversible.  An unconfigured
+        backend raises :class:`KeyError`.
+        """
+        if not _is_text(target):
+            raise ValueError('target must be a 1..256 character string')
+        with self.catalog._connect(write=True) as db:
+            self._ensure_pool_schema(db)
+            if target not in self._configured_targets(db):
+                raise KeyError(target)
+            # Durable fence first: confirmation transactions serialize on the
+            # Catalog write lock against this insert.
+            db.execute('INSERT OR IGNORE INTO _pool_drains(target, closed) VALUES (?, 0)',
+                       (target,))
+
+        # The gate close is its own committed result and never waits on the
+        # Catalog or on a paused executor's return point.
+        self.gate.close(target)
+
+        with self.catalog._connect(write=True) as db:
+            db.execute('UPDATE _pool_drains SET closed=1 WHERE target=?', (target,))
+
+        if self.gate.usage(target) > 0:
+            return 'draining'
+        return 'retired'
+
+    # ----------------------------------------------------------------- recover
+    def recover(self):
+        """Reconcile state after a failed process has been stopped.
+
+        Called with no other process running admit/release/drain.  It releases
+        gate occupancies from attempts that took quota but never became
+        persistent leases, finishes started releases and closes, and leaves
+        confirmed leases and their occupancies untouched.  Repeatable.
+
+        Returns a small summary dict for observability.
+        """
+        summary = {
+            'closed_drains': 0,
+            'orphan_attempts': 0,
+            'continued_releases': 0,
+            'dropped_holdings': 0,
+        }
+
+        # Continue closes whose gate call did not durably finish.
+        with self.catalog._connect(write=True) as db:
+            self._ensure_pool_schema(db)
+            open_drains = [row[0] for row in db.execute(
+                'SELECT target FROM _pool_drains WHERE closed=0')]
+        for target in open_drains:
+            self.gate.close(target)
+            with self.catalog._connect(write=True) as db:
+                db.execute('UPDATE _pool_drains SET closed=1 WHERE target=?', (target,))
+            summary['closed_drains'] += 1
+
+        with self.catalog._connect() as db:
+            trying = db.execute(
+                'SELECT tenant, request_id, token FROM _pool_requests WHERE state=?',
+                (POOL_STATE_TRYING,)).fetchall()
+            releasing = db.execute(
+                'SELECT tenant, request_id FROM _pool_requests WHERE state=?',
+                (POOL_STATE_RELEASING,)).fetchall()
+            release_bindings = {}
+            for tenant, request_id in releasing:
+                release_bindings[(tenant, request_id)] = db.execute(
+                    'SELECT slot, target, token FROM _pool_leases '
+                    'WHERE tenant=? AND request_id=? ORDER BY slot',
+                    (tenant, request_id)).fetchall()
+
+        # Actual occupancy is the authority for what an exited attempt left.
+        holdings = self.gate.holdings()
+
+        for tenant, request_id, token in trying:
+            for tok, slot, target in holdings:
+                if tok == token:
+                    self.gate.drop(tok, slot, target)
+                    summary['dropped_holdings'] += 1
+            # The identity never obtained a persistent lease; the caller may
+            # retry it with the original parameters.
+            with self.catalog._connect(write=True) as db:
+                db.execute(
+                    'UPDATE _pool_requests SET state=?, result_json=NULL '
+                    'WHERE tenant=? AND request_id=? AND state=?',
+                    (POOL_STATE_OPEN, tenant, request_id, POOL_STATE_TRYING))
+            summary['orphan_attempts'] += 1
+
+        for (tenant, request_id), bindings in release_bindings.items():
+            for slot, target, token in bindings:
+                self.gate.drop(token, slot, target)
+                summary['dropped_holdings'] += 1
+            with self.catalog._connect(write=True) as db:
+                db.execute(
+                    'UPDATE _pool_requests SET state=? '
+                    'WHERE tenant=? AND request_id=? AND state=?',
+                    (POOL_STATE_RELEASED, tenant, request_id, POOL_STATE_RELEASING))
+                db.execute('DELETE FROM _pool_leases WHERE tenant=? AND request_id=?',
+                           (tenant, request_id))
+            summary['continued_releases'] += 1
+
+        return summary
