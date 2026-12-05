@@ -1163,3 +1163,644 @@ class BackendPool:
             summary['continued_releases'] += 1
 
         return summary
+
+
+# ===========================================================================
+# Tenant-scoped wave rollout of one shared service target
+# ===========================================================================
+#
+# Several routes may reference one service name.  A release repoints the
+# service's resolved target from ``old`` to ``new`` in ordered waves: each
+# wave's paths must, in every committed graph, resolve wholly to the old or
+# wholly to the new target, and waves cut over strictly in order with their
+# owner's durable approval.  All rollout state (registration, approvals,
+# effectiveness, the verified batch plan and cursor) lives in ``_wave_*``
+# tables of the published Catalog file, so independent processes reopening
+# the same SQLite file continue the same protocol and the write lock makes
+# approval/effect linearizable.
+
+WAVE_MIN_WAVES = 2
+WAVE_MAX_WAVES = 3
+WAVE_MIN_PATHS = 1
+WAVE_MAX_PATHS = 16
+WAVE_PLAN_MAX_STATES = 200000
+WAVE_PLAN_MAX_STEPS = 512
+
+WAVE_STATUS_ACTIVE = 'active'
+WAVE_STATUS_BLOCKED = 'blocked'
+WAVE_STATUS_COMPLETE = 'complete'
+WAVE_GATE_CLEANUP = 'cleanup'
+
+
+class _WavePlanLimit(RuntimeError):
+    """Internal guard: the bounded planner explored more states than allowed."""
+
+
+def _wave_temp_name(tenant, release_id, existing_services):
+    digest = hashlib.sha1(
+        ('wave-tmp\x00' + tenant + '\x00' + release_id).encode('utf-8')
+    ).hexdigest()[:20]
+    name = '_wave_tmp_' + digest
+    suffix = 0
+    while name in existing_services:
+        suffix += 1
+        name = '_wave_tmp_%s_%d' % (digest, suffix)
+    return name
+
+
+def _plan_wave_rollout(*, services, routes, service_name, old_target, new_target,
+                       waves, tenant, release_id):
+    """Find one executable batch sequence for a whole wave release.
+
+    The search state only tracks what the online guarantees care about: the
+    carrier service each participating path references, the mutable target of
+    the original service and the existence/target of the single allowed
+    temporary service.  Every search step is exactly one advance batch with at
+    most ``MAX_BATCH_CHANGES`` record changes.  A successor is accepted only
+    when every wave still resolves to one uniform target, effective waves never
+    regress, and at most the current wave crosses in that batch (so the batch
+    can be gated by that wave's approval).  The goal is the published final
+    graph: every agreed path references the original service again, that
+    service points at ``new_target`` and no temporary service remains.
+
+    Returns the list of step dicts ``{'g': gate, 'ops': [[kind, key, value],
+    ...]}`` (``kind`` is ``'s'`` for a service record or ``'r'`` for a route
+    record; a service value of ``None`` deletes it), or ``None`` when no
+    arrangement satisfies all constraints.
+    """
+    wave_path_lists = [tuple(paths) for _, paths in waves]
+    all_paths = sorted({p for paths in wave_path_lists for p in paths})
+    path_index = {p: i for i, p in enumerate(all_paths)}
+    path_count = len(all_paths)
+    wave_count = len(wave_path_lists)
+
+    temp_name = _wave_temp_name(tenant, release_id, services)
+    # Adding the one temp service is only possible while the tenant is below
+    # the hard 128-service cap after the insert.
+    can_add_temp = len(services) < MAX_GRAPH_ITEMS
+    # Existing immutable services that already carry the old/new target.  Their
+    # definitions and their own routes are never modified; wave paths may be
+    # moved onto them as equivalent carriers.  All carriers sharing one target
+    # are interchangeable (there is no per-service route quota), so one
+    # representative per target class keeps the search small without losing
+    # any feasible arrangement.
+    old_carrier = next((n for n, target in sorted(services.items())
+                        if n != service_name and target == old_target), None)
+    new_carrier = next((n for n, target in sorted(services.items())
+                        if n != service_name and target == new_target), None)
+    fixed_target = dict(services)
+
+    OLD, NEW = 0, 1
+
+    def carrier_target(name, api_target, temp_state):
+        if name == service_name:
+            return old_target if api_target == OLD else new_target
+        if name == temp_name:
+            if temp_state == 0:  # absent
+                return None
+            return old_target if temp_state == 1 else new_target
+        return fixed_target.get(name)
+
+    def wave_vector(state):
+        """Per-wave resolution as OLD/NEW; ``None`` if a wave is mixed/third."""
+        locs, api_target, temp_state = state
+        vector = []
+        for paths in wave_path_lists:
+            targets = set()
+            for path in paths:
+                targets.add(carrier_target(
+                    locs[path_index[path]], api_target, temp_state))
+            if len(targets) != 1:
+                return None
+            target = next(iter(targets))
+            if target == old_target:
+                vector.append(OLD)
+            elif target == new_target:
+                vector.append(NEW)
+            else:
+                return None
+        return tuple(vector)
+
+    def prefix_new(vector):
+        k = 0
+        while k < wave_count and vector[k] == NEW:
+            k += 1
+        return k
+
+    def transition_allowed(parent_vector, child_vector):
+        if child_vector is None:
+            return False
+        k_parent = prefix_new(parent_vector)
+        k_child = prefix_new(child_vector)
+        expected = (NEW,) * k_child + (OLD,) * (wave_count - k_child)
+        if child_vector != expected:
+            # Waves that crossed must be exactly an ordered prefix.
+            return False
+        if k_child < k_parent:
+            # Effective waves keep the new target.
+            return False
+        if k_child > k_parent + 1:
+            # One batch is gated by exactly one wave's approval.
+            return False
+        return True
+
+    initial_locs = tuple(routes.get(path, service_name) for path in all_paths)
+    initial_state = (initial_locs, OLD, 0)  # original service -> old target, temp absent
+
+    def is_goal(state):
+        locs, api_target, temp_state = state
+        return (api_target == NEW and temp_state == 0
+                and all(locs[i] == service_name for i in range(path_count)))
+
+    def generate_actions(state):
+        locs, api_target, temp_state = state
+        parent_vector = wave_vector(state)
+        current = prefix_new(parent_vector)
+        gate = current if current < wave_count else WAVE_GATE_CLEANUP
+        actions = []
+
+        # 1) Flip the original service's target.
+        next_api = NEW if api_target == OLD else OLD
+        actions.append((
+            (locs, next_api, temp_state),
+            {'g': gate,
+             'ops': [['s', service_name,
+                       new_target if next_api == NEW else old_target]]},
+        ))
+
+        # 2) Temp service lifecycle: add with either target, flip, delete when
+        #    no participating path still references it.
+        if temp_state == 0:
+            if can_add_temp:
+                actions.append(((locs, api_target, 1),
+                                {'g': gate, 'ops': [['s', temp_name, old_target]]}))
+                actions.append(((locs, api_target, 2),
+                                {'g': gate, 'ops': [['s', temp_name, new_target]]}))
+        else:
+            next_temp = 2 if temp_state == 1 else 1
+            actions.append((
+                (locs, api_target, next_temp),
+                {'g': gate,
+                 'ops': [['s', temp_name,
+                           new_target if next_temp == 2 else old_target]]},
+            ))
+            if temp_name not in locs:
+                actions.append(((locs, api_target, 0),
+                                {'g': gate, 'ops': [['s', temp_name, None]]}))
+
+        # 3) Move the maximal canonical chunk (up to eight paths of one wave
+        #    sharing one source carrier) onto another carrier.  Moving a group
+        #    of nine therefore decomposes into an eight-path batch followed by
+        #    the remaining one-path batch; smaller arbitrary subsets add no
+        #    feasible arrangement and only enlarge the search.  Paths inside a
+        #    wave are interchangeable for the guarantees, so sorted prefixes
+        #    are without loss of generality.
+        carriers = [service_name]
+        if old_carrier is not None:
+            carriers.append(old_carrier)
+        if new_carrier is not None:
+            carriers.append(new_carrier)
+        if temp_state != 0:
+            carriers.append(temp_name)
+        for paths in wave_path_lists:
+            groups = {}
+            for path in paths:
+                source = locs[path_index[path]]
+                groups.setdefault(source, []).append(path)
+            for source, source_paths in groups.items():
+                chunk_pool = sorted(source_paths)
+                for destination in carriers:
+                    if destination == source:
+                        continue
+                    size = min(MAX_BATCH_CHANGES, len(chunk_pool))
+                    chunk = chunk_pool[:size]
+                    next_locs = list(locs)
+                    for path in chunk:
+                        next_locs[path_index[path]] = destination
+                    next_state = (tuple(next_locs), api_target, temp_state)
+                    ops = [['r', path, destination] for path in chunk]
+                    actions.append((next_state, {'g': gate, 'ops': ops}))
+        return actions
+
+    # Breadth-first search over batch states with parent pointers.  BFS returns
+    # the shortest sequence of valid batches, which keeps the number of
+    # advance calls small; exhausting the reachable graph is a sound
+    # infeasibility verdict (the blocked case).  States are hashable
+    # ``(location tuple, api target, temp state)`` values.
+    parent = {initial_state: None}  # state -> (parent_state, step)
+    depth = {initial_state: 0}
+    queue = [initial_state]
+    head = 0
+    explored = 0
+    goal_state = None
+    while head < len(queue):
+        state = queue[head]
+        head += 1
+        if is_goal(state):
+            goal_state = state
+            break
+        explored += 1
+        if explored > WAVE_PLAN_MAX_STATES:
+            raise _WavePlanLimit('wave rollout planner exceeded its state budget')
+        if depth[state] >= WAVE_PLAN_MAX_STEPS:
+            continue
+
+        parent_vector = wave_vector(state)
+        for next_state, step in generate_actions(state):
+            if next_state in parent:
+                continue
+            if not transition_allowed(parent_vector, wave_vector(next_state)):
+                continue
+            parent[next_state] = (state, step)
+            depth[next_state] = depth[state] + 1
+            queue.append(next_state)
+
+    if goal_state is None:
+        return None
+
+    plan = []
+    current = goal_state
+    while parent[current] is not None:
+        previous, step = parent[current]
+        plan.append(step)
+        current = previous
+    plan.reverse()
+    return plan
+
+
+class WaveRollout:
+    """Drive a分批 (batched) wave rollout of one tenant's shared service.
+
+    Constructed against one published :class:`Catalog` file and a tenant ID.
+    All protocol state is persisted in the Catalog SQLite file, so any number
+    of independent processes may open ``WaveRollout(Catalog(path), tenant)``
+    and call :meth:`begin`, :meth:`set_allowed` and :meth:`advance`; the
+    SQLite write lock serializes approval and effect commits.
+    """
+
+    def __init__(self, catalog, tenant):
+        if not isinstance(catalog, Catalog):
+            raise ValueError('catalog must be a Catalog instance')
+        if not _is_text(tenant):
+            raise ValueError('tenant must be a 1..256 character string')
+        self.catalog = catalog
+        self.tenant = tenant
+        with catalog._connect(write=True) as db:
+            self._ensure_wave_schema(db)
+
+    @staticmethod
+    def _ensure_wave_schema(db):
+        # One kept release record per tenant (the current one or the most
+        # recently completed one); identity is (tenant, release_id).
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _wave_releases ('
+            'tenant TEXT NOT NULL, release_id TEXT NOT NULL, '
+            'service TEXT NOT NULL, old_target TEXT NOT NULL, '
+            'new_target TEXT NOT NULL, params_json TEXT NOT NULL, '
+            'status TEXT NOT NULL, plan_json TEXT, cursor INTEGER NOT NULL DEFAULT 0, '
+            'PRIMARY KEY (tenant, release_id))')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _wave_waves ('
+            'tenant TEXT NOT NULL, release_id TEXT NOT NULL, '
+            'wave_index INTEGER NOT NULL, wave_name TEXT NOT NULL, '
+            'allowed INTEGER NOT NULL DEFAULT 0, '
+            'effective INTEGER NOT NULL DEFAULT 0, '
+            'PRIMARY KEY (tenant, release_id, wave_index))')
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS _wave_paths ('
+            'tenant TEXT NOT NULL, release_id TEXT NOT NULL, '
+            'wave_index INTEGER NOT NULL, path TEXT NOT NULL, '
+            'PRIMARY KEY (tenant, release_id, path))')
+
+    # ------------------------------------------------------------------ begin
+    @staticmethod
+    def _validate_waves_shape(waves):
+        if not isinstance(waves, tuple) or not (WAVE_MIN_WAVES <= len(waves) <= WAVE_MAX_WAVES):
+            raise ValueError('waves must be an ordered tuple of 2..3 (wave, paths) pairs')
+        normalized = []
+        seen_names = set()
+        seen_paths = set()
+        for item in waves:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError('each wave must be a (wave_name, paths_tuple) pair')
+            name, paths = item
+            if not _is_text(name):
+                raise ValueError('wave name must be a 1..256 character string')
+            if name in seen_names:
+                raise ValueError('wave names must be distinct')
+            seen_names.add(name)
+            if (not isinstance(paths, tuple)
+                    or not (WAVE_MIN_PATHS <= len(paths) <= WAVE_MAX_PATHS)):
+                raise ValueError('each wave must be a tuple of 1..16 paths')
+            normalized_paths = []
+            for path in paths:
+                if not _is_text(path):
+                    raise ValueError('wave paths must be 1..256 character strings')
+                if path in seen_paths:
+                    raise ValueError('every path must occur in exactly one wave')
+                seen_paths.add(path)
+                normalized_paths.append(path)
+            normalized.append((name, tuple(normalized_paths)))
+        return tuple(normalized)
+
+    def begin(self, release_id, service, target, waves):
+        """Register a release without touching the configuration body.
+
+        Returns ``True`` for a new registration and ``False`` when the same
+        ``release_id`` with identical parameters is replayed.  Same identity
+        with different parameters or a new identity while an unfinished
+        release is kept raises :class:`Conflict`.  A new ID may replace the
+        tenant's most recently completed record.
+        """
+        if not _is_text(release_id):
+            raise ValueError('release_id must be a 1..256 character string')
+        if not _is_text(service):
+            raise ValueError('service must be a 1..256 character string')
+        if not isinstance(target, str) or not target:
+            raise ValueError('target must be a nonempty string')
+        normalized_waves = self._validate_waves_shape(waves)
+        params = [service, target,
+                  [[name, list(paths)] for name, paths in normalized_waves]]
+        params_json = json.dumps(params, separators=(',', ':'), ensure_ascii=True)
+
+        with self.catalog._connect(write=True) as db:
+            self._ensure_wave_schema(db)
+            existing = db.execute(
+                'SELECT params_json FROM _wave_releases '
+                'WHERE tenant=? AND release_id=?',
+                (self.tenant, release_id)).fetchone()
+            if existing is not None:
+                # Identity replay is decided before graph re-validation: a
+                # completed release has already moved the service to target.
+                if existing[0] == params_json:
+                    return False
+                raise Conflict(
+                    'release_id %r is already registered with different parameters'
+                    % release_id)
+
+            if db.execute('SELECT 1 FROM tenants WHERE id=?',
+                          (self.tenant,)).fetchone() is None:
+                raise KeyError(self.tenant)
+            service_row = db.execute(
+                'SELECT target FROM services WHERE tenant=? AND name=?',
+                (self.tenant, service)).fetchone()
+            if service_row is None:
+                raise KeyError(service)
+            old_target = service_row[0]
+            if target == old_target:
+                raise ValueError('the new target must differ from the service current target')
+
+            referenced = {row[0] for row in db.execute(
+                'SELECT path FROM routes WHERE tenant=? AND service=?',
+                (self.tenant, service))}
+            partition = set()
+            for _, paths in normalized_waves:
+                partition.update(paths)
+            if partition != referenced:
+                raise ValueError(
+                    'wave paths must be disjoint and together exactly the paths '
+                    'currently referencing service %r' % service)
+
+            kept = db.execute(
+                'SELECT release_id, status FROM _wave_releases WHERE tenant=?',
+                (self.tenant,)).fetchone()
+            if kept is not None:
+                kept_id, kept_status = kept
+                if kept_status != WAVE_STATUS_COMPLETE:
+                    raise Conflict(
+                        'tenant %r already keeps an unfinished release %r'
+                        % (self.tenant, kept_id))
+                # A completed record may be replaced by a new identity.
+                db.execute('DELETE FROM _wave_paths WHERE tenant=? AND release_id=?',
+                           (self.tenant, kept_id))
+                db.execute('DELETE FROM _wave_waves WHERE tenant=? AND release_id=?',
+                           (self.tenant, kept_id))
+                db.execute('DELETE FROM _wave_releases WHERE tenant=? AND release_id=?',
+                           (self.tenant, kept_id))
+
+            db.execute(
+                'INSERT INTO _wave_releases (tenant, release_id, service, old_target, '
+                'new_target, params_json, status, plan_json, cursor) '
+                'VALUES (?,?,?,?,?,?,?,?,?)',
+                (self.tenant, release_id, service, old_target, target, params_json,
+                 WAVE_STATUS_ACTIVE, None, 0))
+            for index, (name, paths) in enumerate(normalized_waves):
+                db.execute(
+                    'INSERT INTO _wave_waves (tenant, release_id, wave_index, wave_name, '
+                    'allowed, effective) VALUES (?,?,?,?,0,0)',
+                    (self.tenant, release_id, index, name))
+                db.executemany(
+                    'INSERT INTO _wave_paths (tenant, release_id, wave_index, path) '
+                    'VALUES (?,?,?,?)',
+                    [(self.tenant, release_id, index, path) for path in paths])
+            return True
+
+    # ------------------------------------------------------------- set_allowed
+    def set_allowed(self, release_id, wave, allowed):
+        """Allow or withdraw one wave's release decision.
+
+        Only the earliest wave that is not yet effective can be allowed.
+        Same-value calls return ``False``; a durable change returns ``True``.
+        Withdrawing an effective wave or allowing a wave that is not yet the
+        earliest effective frontier raises :class:`Conflict`.  This entry
+        never writes the configuration graph.
+        """
+        if not _is_text(release_id):
+            raise ValueError('release_id must be a 1..256 character string')
+        if not _is_text(wave):
+            raise ValueError('wave must be a 1..256 character string')
+        if type(allowed) is not bool:
+            raise ValueError('allowed must be a boolean')
+
+        with self.catalog._connect(write=True) as db:
+            self._ensure_wave_schema(db)
+            if db.execute(
+                    'SELECT 1 FROM _wave_releases WHERE tenant=? AND release_id=?',
+                    (self.tenant, release_id)).fetchone() is None:
+                raise KeyError(release_id)
+            wave_rows = db.execute(
+                'SELECT wave_index, wave_name, allowed, effective '
+                'FROM _wave_waves WHERE tenant=? AND release_id=? ORDER BY wave_index',
+                (self.tenant, release_id)).fetchall()
+            target = next((row for row in wave_rows if row[1] == wave), None)
+            if target is None:
+                raise KeyError(wave)
+            index, _name, is_allowed, effective = target
+
+            if effective:
+                if allowed:
+                    # Repeated approval of an already effective wave is a no-op.
+                    return False
+                raise Conflict('effective wave %r cannot be withdrawn' % wave)
+
+            earliest = next((row for row in wave_rows if not row[3]), None)
+            if earliest is None or earliest[0] != index:
+                raise Conflict(
+                    'only the earliest wave that is not fully effective may be allowed')
+
+            new_value = 1 if allowed else 0
+            if new_value == is_allowed:
+                return False
+            db.execute(
+                'UPDATE _wave_waves SET allowed=? '
+                'WHERE tenant=? AND release_id=? AND wave_index=?',
+                (new_value, self.tenant, release_id, index))
+            return True
+
+    # ----------------------------------------------------------------- advance
+    def _wave_definitions(self, db, release_id):
+        rows = db.execute(
+            'SELECT wave_index, wave_name FROM _wave_waves '
+            'WHERE tenant=? AND release_id=? ORDER BY wave_index',
+            (self.tenant, release_id)).fetchall()
+        definitions = []
+        for index, name in rows:
+            paths = tuple(row[0] for row in db.execute(
+                'SELECT path FROM _wave_paths '
+                'WHERE tenant=? AND release_id=? AND wave_index=? ORDER BY path',
+                (self.tenant, release_id, index)))
+            definitions.append((name, paths))
+        return tuple(definitions)
+
+    @staticmethod
+    def _apply_wave_step(db, tenant, step):
+        for kind, key, value in step['ops']:
+            if kind == 's':
+                if value is None:
+                    db.execute('DELETE FROM services WHERE tenant=? AND name=?',
+                                (tenant, key))
+                else:
+                    db.execute(
+                        'INSERT INTO services (tenant, name, target) VALUES (?,?,?) '
+                        'ON CONFLICT(tenant, name) DO UPDATE SET target=excluded.target',
+                        (tenant, key, value))
+            elif kind == 'r':
+                if value is None:
+                    db.execute('DELETE FROM routes WHERE tenant=? AND path=?',
+                               (tenant, key))
+                else:
+                    db.execute(
+                        'INSERT INTO routes (tenant, path, service) VALUES (?,?,?) '
+                        'ON CONFLICT(tenant, path) DO UPDATE SET service=excluded.service',
+                        (tenant, key, value))
+            else:  # pragma: no cover - plan internal format
+                raise ValueError('unknown wave plan operation %r' % (kind,))
+
+    def _refresh_effective(self, db, release_id, new_target):
+        """Mark waves whose every path now resolves to the release target."""
+        target_of_path = dict(db.execute(
+            'SELECT r.path, s.target FROM routes r '
+            'JOIN services s ON r.tenant = s.tenant AND r.service = s.name '
+            'WHERE r.tenant=?', (self.tenant,)))
+        indexes = [row[0] for row in db.execute(
+            'SELECT wave_index FROM _wave_waves WHERE tenant=? AND release_id=?',
+            (self.tenant, release_id))]
+        for index in indexes:
+            paths = [row[0] for row in db.execute(
+                'SELECT path FROM _wave_paths '
+                'WHERE tenant=? AND release_id=? AND wave_index=?',
+                (self.tenant, release_id, index))]
+            if paths and all(target_of_path.get(path) == new_target for path in paths):
+                db.execute(
+                    'UPDATE _wave_waves SET effective=1 '
+                    'WHERE tenant=? AND release_id=? AND wave_index=? AND effective=0',
+                    (self.tenant, release_id, index))
+
+    def advance(self, release_id):
+        """Push the release forward by at most one configuration batch.
+
+        Returns ``'waiting'`` when the next wave has no current approval (the
+        graph is untouched), ``'blocked'`` when the whole release has no
+        feasible arrangement after the first approval (graph untouched),
+        ``'progressed'`` after committing one batch while the final graph is
+        not yet reached, or ``'complete'`` once the final graph is committed
+        (repeated calls are idempotent).
+        """
+        if not _is_text(release_id):
+            raise ValueError('release_id must be a 1..256 character string')
+
+        with self.catalog._connect(write=True) as db:
+            self._ensure_wave_schema(db)
+            record = db.execute(
+                'SELECT service, old_target, new_target, status, plan_json, cursor '
+                'FROM _wave_releases WHERE tenant=? AND release_id=?',
+                (self.tenant, release_id)).fetchone()
+            if record is None:
+                raise KeyError(release_id)
+            service, old_target, new_target, status, plan_json, cursor = record
+
+            if status == WAVE_STATUS_COMPLETE:
+                return 'complete'
+            if status == WAVE_STATUS_BLOCKED:
+                return WAVE_STATUS_BLOCKED
+
+            wave_rows = db.execute(
+                'SELECT wave_index, wave_name, allowed, effective '
+                'FROM _wave_waves WHERE tenant=? AND release_id=? ORDER BY wave_index',
+                (self.tenant, release_id)).fetchall()
+
+            if plan_json is None:
+                # Planning (and the blocked verdict) is only attempted once an
+                # earliest non-effective wave carries a current approval.
+                if not any(is_allowed and not effective
+                           for _idx, _name, is_allowed, effective in wave_rows):
+                    return 'waiting'
+
+                services = dict(db.execute(
+                    'SELECT name, target FROM services WHERE tenant=?',
+                    (self.tenant,)))
+                routes = dict(db.execute(
+                    'SELECT path, service FROM routes WHERE tenant=?',
+                    (self.tenant,)))
+                definitions = self._wave_definitions(db, release_id)
+                try:
+                    plan = _plan_wave_rollout(
+                        services=services, routes=routes, service_name=service,
+                        old_target=old_target, new_target=new_target,
+                        waves=definitions, tenant=self.tenant, release_id=release_id)
+                except _WavePlanLimit:
+                    # Never guess: surface the internal bound rather than
+                    # misreporting a feasible release as blocked.
+                    raise
+                if plan is None:
+                    db.execute(
+                        'UPDATE _wave_releases SET status=? '
+                        'WHERE tenant=? AND release_id=?',
+                        (WAVE_STATUS_BLOCKED, self.tenant, release_id))
+                    return WAVE_STATUS_BLOCKED
+                db.execute(
+                    'UPDATE _wave_releases SET plan_json=?, cursor=0 '
+                    'WHERE tenant=? AND release_id=?',
+                    (json.dumps(plan, separators=(',', ':')), self.tenant, release_id))
+                plan_cursor = 0
+            else:
+                plan = json.loads(plan_json)
+                plan_cursor = cursor
+
+            if plan_cursor >= len(plan):
+                db.execute(
+                    'UPDATE _wave_releases SET status=? WHERE tenant=? AND release_id=?',
+                    (WAVE_STATUS_COMPLETE, self.tenant, release_id))
+                return 'complete'
+
+            step = plan[plan_cursor]
+            gate = step.get('g', WAVE_GATE_CLEANUP)
+            if isinstance(gate, int):
+                gate_row = wave_rows[gate]
+                if not gate_row[2]:  # allowed flag
+                    return 'waiting'
+
+            # One batch per call; the immediate write lock serializes this
+            # approval check and the effect commit against set_allowed.
+            self._apply_wave_step(db, self.tenant, step)
+            self._refresh_effective(db, release_id, new_target)
+
+            next_cursor = plan_cursor + 1
+            finished = next_cursor >= len(plan)
+            db.execute(
+                'UPDATE _wave_releases SET cursor=?, status=? '
+                'WHERE tenant=? AND release_id=?',
+                (next_cursor,
+                 WAVE_STATUS_COMPLETE if finished else WAVE_STATUS_ACTIVE,
+                 self.tenant, release_id))
+            return 'complete' if finished else 'progressed'
