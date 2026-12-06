@@ -1804,3 +1804,539 @@ class WaveRollout:
                  WAVE_STATUS_COMPLETE if finished else WAVE_STATUS_ACTIVE,
                  self.tenant, release_id))
             return 'complete' if finished else 'progressed'
+
+
+# ===========================================================================
+# Three-disk erasure-coded configuration archive
+# ===========================================================================
+#
+# A configuration body is split into two data shards D0, D1 plus one parity
+# shard P = D0 XOR D1, one stripe at a time.  Any single shard can be rebuilt
+# from the other two, so losing any one of the three disks leaves the archive
+# recoverable.  Every stored block carries its length and SHA-256 digest in
+# the SQLite index, so a block that comes back with the right length but the
+# wrong bytes is detected instead of being trusted.  The body and the coded
+# blocks live only on the three stores; the index holds layout, lengths,
+# digests and progress metadata but never the configuration text itself.
+
+ARCHIVE_STORE_COUNT = 3
+ARCHIVE_BLOCK_SIZE = 256          # every coded block is at most this many bytes
+ARCHIVE_MAX_BACKUPS = 8
+ARCHIVE_MAX_REPAIRS = 24
+REPAIR_MIN_LIMIT = 1024
+REPAIR_MAX_LIMIT = 16384
+
+ARCHIVE_STATUS_SAVING = 'saving'
+ARCHIVE_STATUS_COMPLETE = 'complete'
+REPAIR_STATUS_FILLING = 'filling'
+REPAIR_STATUS_VERIFYING = 'verifying'
+REPAIR_STATUS_COMPLETE = 'complete'
+
+
+def _xor_bytes(left, right, size):
+    return bytes(a ^ b for a, b in zip(left.ljust(size, b'\x00'), right.ljust(size, b'\x00')))
+
+
+def _validate_snapshot(snapshot):
+    """Validate the externally supplied graph shape and size.
+
+    Mirrors the static-installation rules: sequences of unique text pairs, at
+    most :data:`MAX_GRAPH_ITEMS` of each kind, and every route referencing a
+    service inside the same snapshot.
+    """
+    if not isinstance(snapshot, Snapshot):
+        raise ValueError('snapshot must be a Snapshot instance')
+    if not _is_text(snapshot.tenant):
+        raise ValueError('snapshot tenant must be a 1..%d character string' % MAX_TEXT_LEN)
+    for label, rows in (('services', snapshot.services), ('routes', snapshot.routes)):
+        if not isinstance(rows, tuple):
+            raise ValueError('snapshot %s must be a tuple of text pairs' % label)
+        if len(rows) > MAX_GRAPH_ITEMS:
+            raise ValueError('a snapshot holds at most %d %s' % (MAX_GRAPH_ITEMS, label))
+        seen = set()
+        for row in rows:
+            if not isinstance(row, tuple) or len(row) != 2:
+                raise ValueError('each %s entry must be a text pair' % label)
+            key, value = row
+            if not _is_text(key) or not _is_text(value):
+                raise ValueError('snapshot %s keys and values must be 1..%d character strings'
+                                 % (label, MAX_TEXT_LEN))
+            if key in seen:
+                raise ValueError('duplicate %s key %r in snapshot' % (label, key))
+            seen.add(key)
+    services = {name for name, _target in snapshot.services}
+    for _path, service in snapshot.routes:
+        if service not in services:
+            raise ValueError('route references missing service %r' % service)
+
+
+def _archive_body(snapshot):
+    """The canonical ASCII body, byte-identical to Snapshot.digest's input."""
+    data = json.dumps((snapshot.tenant, tuple(sorted(snapshot.services)),
+                       tuple(sorted(snapshot.routes))),
+                      separators=(',', ':'), ensure_ascii=True)
+    return data.encode('ascii')
+
+
+class BackupArchive:
+    """Erasure-coded, resumable configuration archive on three independent disks.
+
+    ``index_path`` names a standalone local SQLite file holding only metadata.
+    ``stores`` maps the three disk names to objects implementing
+    ``get(backup_id, key) -> bytes`` (missing block raises :class:`KeyError`,
+    inaccessible disk raises :class:`OSError`) and
+    ``put(backup_id, key, data)`` (atomic replacement; an :class:`OSError`
+    may still mean the block landed).  An independently reopened
+    :class:`BackupArchive` against the same index and disk names resumes any
+    unfinished save or repair.
+    """
+
+    def __init__(self, index_path, stores):
+        if not isinstance(stores, dict) or len(stores) != ARCHIVE_STORE_COUNT:
+            raise ValueError('stores must be a dict naming exactly %d independent disks'
+                             % ARCHIVE_STORE_COUNT)
+        if any(not _is_text(name) for name in stores):
+            raise ValueError('store names must be 1..%d character strings' % MAX_TEXT_LEN)
+        for name, store in stores.items():
+            if not all(callable(getattr(store, method, None)) for method in ('get', 'put')):
+                raise ValueError('store %r must implement get and put' % name)
+        self.index_path = os.fspath(index_path)
+        self.stores = dict(stores)
+        self.store_names = tuple(sorted(stores))
+        with self._index(write=True) as db:
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _archive_backups ('
+                'backup_id TEXT PRIMARY KEY, status TEXT NOT NULL, digest TEXT NOT NULL, '
+                'body_len INTEGER NOT NULL, stores_json TEXT NOT NULL, next_seq INTEGER NOT NULL, '
+                'unit_count INTEGER NOT NULL)')
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _archive_blocks ('
+                'backup_id TEXT NOT NULL, store_name TEXT NOT NULL, seq INTEGER NOT NULL, '
+                'key TEXT NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL, '
+                'PRIMARY KEY (backup_id, store_name, seq))')
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS _archive_repairs ('
+                'repair_id TEXT PRIMARY KEY, backup_id TEXT NOT NULL, store_name TEXT NOT NULL, '
+                'status TEXT NOT NULL, fill_cursor INTEGER NOT NULL, verify_cursor INTEGER NOT NULL)')
+
+    @contextmanager
+    def _index(self, *, write=False):
+        with closing(sqlite3.connect(self.index_path, timeout=30)) as db:
+            db.execute('PRAGMA foreign_keys=ON')
+            if write:
+                db.execute('BEGIN IMMEDIATE')
+            else:
+                db.execute('BEGIN')
+            try:
+                yield db
+            except Exception:
+                db.rollback()
+                raise
+            else:
+                db.commit()
+
+    # ------------------------------------------------------------------ layout
+    @staticmethod
+    def _plan_shards(body):
+        """Return ``(d0, d1, parity)`` block lists for one canonical body."""
+        n = len(body)
+        half = (n + 1) // 2
+        d0 = body[:half]
+        d1 = body[half:]
+        block = ARCHIVE_BLOCK_SIZE
+        data0 = [d0[i:i + block] for i in range(0, len(d0), block)]
+        data1 = [d1[i:i + block] for i in range(0, len(d1), block)]
+        unit_count = max(len(data0), len(data1), 1)
+        data0 += [b''] * (unit_count - len(data0))
+        data1 += [b''] * (unit_count - len(data1))
+        parity = [_xor_bytes(data0[i], data1[i], block)
+                  [:max(len(data0[i]), len(data1[i]))]
+                  for i in range(unit_count)]
+        return data0, data1, parity, unit_count
+
+    def _key(self, backup_id, seq):
+        return 'blk-%06d' % seq
+
+    # -------------------------------------------------------------------- save
+    def save(self, backup_id, snapshot):
+        """Persist one snapshot across the three disks.
+
+        Returns ``True`` for the first completed save and ``False`` for a
+        replay of an already completed, identical archive without touching the
+        disks.  A registered identity presented with different content raises
+        :class:`Conflict`; malformed snapshots raise :class:`ValueError`.  A
+        store :class:`OSError` is reported unchanged while the identity and
+        every already-landed block are kept, so retrying the same snapshot
+        finishes the job.
+        """
+        if not _is_text(backup_id):
+            raise ValueError('backup_id must be a 1..%d character string' % MAX_TEXT_LEN)
+        _validate_snapshot(snapshot)
+        normalized = Snapshot(snapshot.tenant, tuple(sorted(snapshot.services)),
+                              tuple(sorted(snapshot.routes)))
+        digest = normalized.digest
+        body = _archive_body(normalized)
+
+        data0, data1, parity, planned_units = self._plan_shards(body)
+        planned_blocks = (data0, data1, parity)
+
+        with self._index(write=True) as db:
+            row = db.execute('SELECT status, digest FROM _archive_backups WHERE backup_id=?',
+                             (backup_id,)).fetchone()
+            if row is not None:
+                status, existing_digest = row
+                if existing_digest != digest:
+                    raise Conflict('backup_id %r is already registered with different content'
+                                   % backup_id)
+                if status == ARCHIVE_STATUS_COMPLETE:
+                    return False
+            else:
+                if db.execute('SELECT COUNT(*) FROM _archive_backups').fetchone()[0] >= ARCHIVE_MAX_BACKUPS:
+                    raise Conflict('at most %d distinct backup identities are supported'
+                                   % ARCHIVE_MAX_BACKUPS)
+                unit_count = planned_units
+                # The role assignment (which disk holds data0, data1, parity)
+                # is part of the durable layout: restoring must never infer the
+                # body-half order from the store names' sort order.
+                role_map = {name: role for role, name in enumerate(self.store_names)}
+                stores_json = json.dumps(
+                    [[name, role_map[name]] for name in self.store_names],
+                    separators=(',', ':'), ensure_ascii=True)
+                db.execute(
+                    'INSERT INTO _archive_backups VALUES (?,?,?,?,?,0,?)',
+                    (backup_id, ARCHIVE_STATUS_SAVING, digest, len(body), stores_json,
+                     unit_count))
+                for store_index, name in enumerate(self.store_names):
+                    for seq, chunk in enumerate(planned_blocks[store_index]):
+                        db.execute(
+                            'INSERT INTO _archive_blocks VALUES (?,?,?,?,?,?)',
+                            (backup_id, name, seq, self._key(backup_id, seq), len(chunk),
+                             hashlib.sha256(chunk).hexdigest()))
+
+        # Block writes happen outside index transactions; the durable cursor
+        # only advances once all three puts of one stripe have returned.
+        while True:
+            with self._index(write=True) as db:
+                next_seq, unit_count = db.execute(
+                    'SELECT next_seq, unit_count FROM _archive_backups WHERE backup_id=?',
+                    (backup_id,)).fetchone()
+                if next_seq >= unit_count:
+                    db.execute('UPDATE _archive_backups SET status=? WHERE backup_id=?',
+                               (ARCHIVE_STATUS_COMPLETE, backup_id))
+                    return True
+                plan = db.execute(
+                    'SELECT store_name, seq, key FROM _archive_blocks '
+                    'WHERE backup_id=? AND seq=? ORDER BY store_name',
+                    (backup_id, next_seq)).fetchall()
+            for store_index, (name, seq, key) in enumerate(plan):
+                self.stores[name].put(backup_id, key, planned_blocks[store_index][seq])
+            with self._index(write=True) as db:
+                db.execute('UPDATE _archive_backups SET next_seq=? WHERE backup_id=?',
+                           (next_seq + 1, backup_id))
+
+    # ----------------------------------------------------------------- restore
+    def _backup_layout(self, db, backup_id):
+        """Return ``(role_names, role_by_name)`` for a registered backup.
+
+        ``role_names`` lists disk names in shard role order (data0, data1,
+        parity); the index stores that assignment explicitly so body-half
+        ordering never depends on lexicographic disk names.
+        """
+        row = db.execute('SELECT stores_json FROM _archive_backups WHERE backup_id=?',
+                         (backup_id,)).fetchone()
+        if row is None:
+            raise KeyError(backup_id)
+        entries = json.loads(row[0])
+        if entries and isinstance(entries[0], str):
+            # Layout written by an early in-memory prototype: roles follow order.
+            ordered = [(name, index) for index, name in enumerate(entries)]
+        else:
+            ordered = [(name, int(role)) for name, role in entries]
+        present = {name for name, _role in ordered}
+        if present != set(self.store_names) or len(ordered) != ARCHIVE_STORE_COUNT:
+            raise ValueError('archive stores do not match the disks registered for %r'
+                             % backup_id)
+        ordered.sort(key=lambda item: item[1])
+        role_names = tuple(name for name, _role in ordered)
+        role_by_name = {name: role for name, role in ordered}
+        return role_names, role_by_name
+
+    def _backup_names(self, db, backup_id):
+        return self._backup_layout(db, backup_id)[0]
+
+    @staticmethod
+    def _reconstruct(verified, names, expected, block):
+        """Rebuild every shard position from whatever pair is verifiable.
+
+        ``expected`` supplies the authoritative block length for every shard
+        position so XOR results are trimmed back to the exact stored length;
+        each rebuilt block is checked against the index digest by the caller.
+        """
+        positions = max(len(expected[name]) for name in names)
+        rebuilt = {name: [None] * positions for name in names}
+        n0, n1, np = names[0], names[1], names[2]
+        for seq in range(positions):
+            a = verified[n0].get(seq)
+            b = verified[n1].get(seq)
+            c = verified[np].get(seq)
+            if a is not None and b is not None:
+                rebuilt[n0][seq] = a
+                rebuilt[n1][seq] = b
+                rebuilt[np][seq] = _xor_bytes(a, b, block)
+            elif a is not None and c is not None:
+                rebuilt[n0][seq] = a
+                rebuilt[np][seq] = c
+                rebuilt[n1][seq] = _xor_bytes(a, c, block)
+            elif b is not None and c is not None:
+                rebuilt[n1][seq] = b
+                rebuilt[np][seq] = c
+                rebuilt[n0][seq] = _xor_bytes(b, c, block)
+            # XOR outputs span the full stripe width; trim each shard back to
+            # the exact length it was stored with (empty tail blocks included).
+            for name in names:
+                part = rebuilt[name][seq]
+                if part is None:
+                    continue
+                wanted_len = expected[name][seq][1]
+                rebuilt[name][seq] = part[:wanted_len]
+        return rebuilt
+
+    def restore(self, backup_id, catalog):
+        """Verify and install one archived graph into ``catalog``.
+
+        A disk that is inaccessible, missing or returns corrupted bytes is
+        treated as failed; as long as the other two disks verify, the exact
+        body is reconstructed and its SHA-256 digest is checked before
+        anything is installed.  Failure to verify and rebuild a complete body
+        raises :class:`ValueError` and leaves the destination catalog
+        untouched.  Unknown or unfinished archives raise :class:`KeyError`.
+        """
+        if not isinstance(catalog, Catalog):
+            raise ValueError('catalog must be a Catalog instance')
+        if not _is_text(backup_id):
+            raise ValueError('backup_id must be a 1..%d character string' % MAX_TEXT_LEN)
+        with self._index() as db:
+            meta = db.execute(
+                'SELECT status, digest, body_len, unit_count FROM _archive_backups WHERE backup_id=?',
+                (backup_id,)).fetchone()
+            if meta is None:
+                raise KeyError(backup_id)
+            status, wanted_digest, body_len, unit_count = meta
+            if status != ARCHIVE_STATUS_COMPLETE:
+                raise KeyError(backup_id)
+            names = self._backup_names(db, backup_id)
+            layout = {name: {} for name in names}
+            for name, seq, key, length, digest in db.execute(
+                    'SELECT store_name, seq, key, length, digest FROM _archive_blocks '
+                    'WHERE backup_id=? ORDER BY store_name, seq', (backup_id,)):
+                layout[name][seq] = (key, length, digest)
+
+        # One read per expected block; bad length/content disqualifies a disk,
+        # never silently substitutes a block that merely looks plausible.
+        verified = {name: {} for name in names}
+        failed_disks = set()
+        for name in names:
+            store = self.stores[name]
+            try:
+                for seq, (key, length, digest) in sorted(layout[name].items()):
+                    try:
+                        data = store.get(backup_id, key)
+                    except KeyError:
+                        failed_disks.add(name)
+                        break
+                    if not isinstance(data, bytes) or len(data) != length \
+                            or hashlib.sha256(data).hexdigest() != digest:
+                        failed_disks.add(name)
+                        break
+                    verified[name][seq] = data
+            except OSError:
+                failed_disks.add(name)
+
+        expected = {name: [layout[name].get(seq) for seq in range(unit_count)]
+                    for name in names}
+        rebuilt = self._reconstruct(verified, names, expected, ARCHIVE_BLOCK_SIZE)
+        if any(part is None for name in names for part in rebuilt[name]):
+            raise ValueError('archive %r cannot be verified and rebuilt from the available disks'
+                             % backup_id)
+        # Every rebuilt block must match the index's own length and digest, so
+        # a single undetected wrong byte still cannot reach the destination.
+        for name in names:
+            for seq, part in enumerate(rebuilt[name]):
+                block_len, block_digest = expected[name][seq][1], expected[name][seq][2]
+                if len(part) != block_len or hashlib.sha256(part).hexdigest() != block_digest:
+                    raise ValueError('archive %r block verification failed on disk %r'
+                                     % (backup_id, name))
+        data0 = b''.join(rebuilt[names[0]])
+        data1 = b''.join(rebuilt[names[1]])
+        body = data0 + data1
+        if len(body) != body_len or hashlib.sha256(body).hexdigest() != wanted_digest:
+            raise ValueError('archive %r failed end-to-end content verification' % backup_id)
+        try:
+            payload = json.loads(body.decode('ascii'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError('archive %r does not decode to a valid snapshot' % backup_id) from exc
+        try:
+            tenant, services, routes = payload
+            snapshot = Snapshot(tenant, tuple(tuple(pair) for pair in services),
+                                tuple(tuple(pair) for pair in routes))
+        except (TypeError, ValueError) as exc:
+            raise ValueError('archive %r has an invalid snapshot shape' % backup_id) from exc
+        _validate_snapshot(snapshot)
+        if snapshot.digest != wanted_digest:
+            raise ValueError('archive %r digest mismatch after reconstruction' % backup_id)
+        return catalog.install(snapshot)
+
+    # ------------------------------------------------------------------ repair
+    def repair(self, backup_id, store_name, repair_id, limit):
+        """Refill one replaced, empty disk in bounded, resumable calls.
+
+        Only blocks of ``backup_id`` on the disk named ``store_name`` are
+        written; the two unchanged disks are read but never modified.  Returns
+        ``(processed, complete)`` where ``processed`` counts bytes actually
+        returned by ``get`` and bytes handed to ``put`` during this call only.
+        A crashed call, including a put that landed without returning, is
+        resumed by reopening the index and reusing the same ``repair_id``;
+        the completed replay returns ``(0, True)``.
+        """
+        if not _is_text(repair_id):
+            raise ValueError('repair_id must be a 1..%d character string' % MAX_TEXT_LEN)
+        if not _is_text(backup_id):
+            raise ValueError('backup_id must be a 1..%d character string' % MAX_TEXT_LEN)
+        if not _is_text(store_name):
+            raise ValueError('store_name must be a 1..%d character string' % MAX_TEXT_LEN)
+        if not _is_int(limit) or not REPAIR_MIN_LIMIT <= limit <= REPAIR_MAX_LIMIT:
+            raise ValueError('limit must be an integer in %d..%d (booleans are rejected)'
+                             % (REPAIR_MIN_LIMIT, REPAIR_MAX_LIMIT))
+
+        with self._index(write=True) as db:
+            meta = db.execute(
+                'SELECT status, stores_json, unit_count FROM _archive_backups WHERE backup_id=?',
+                (backup_id,)).fetchone()
+            if meta is None:
+                raise KeyError(backup_id)
+            backup_status, _stores_json, unit_count = meta
+            if backup_status != ARCHIVE_STATUS_COMPLETE:
+                raise KeyError(backup_id)
+            names = self._backup_names(db, backup_id)
+            if store_name not in names:
+                raise KeyError(store_name)
+            other_names = [name for name in names if name != store_name]
+
+            existing = db.execute(
+                'SELECT backup_id, store_name, status FROM _archive_repairs WHERE repair_id=?',
+                (repair_id,)).fetchone()
+            active = db.execute(
+                'SELECT repair_id FROM _archive_repairs WHERE backup_id=? AND status != ?',
+                (backup_id, REPAIR_STATUS_COMPLETE)).fetchall()
+            if existing is not None:
+                if existing[0] != backup_id or existing[1] != store_name:
+                    raise Conflict('repair_id %r is already registered with different parameters'
+                                   % repair_id)
+                if existing[2] == REPAIR_STATUS_COMPLETE:
+                    return (0, True)
+                if any(rid != repair_id for (rid,) in active):
+                    raise Conflict('another repair of backup %r is already in progress'
+                                   % backup_id)
+                status, fill_cursor, verify_cursor = db.execute(
+                    'SELECT status, fill_cursor, verify_cursor FROM _archive_repairs '
+                    'WHERE repair_id=?', (repair_id,)).fetchone()
+            else:
+                if active:
+                    raise Conflict('another repair of backup %r is already in progress'
+                                   % backup_id)
+                if db.execute('SELECT COUNT(*) FROM _archive_repairs').fetchone()[0] \
+                        >= ARCHIVE_MAX_REPAIRS:
+                    raise Conflict('at most %d distinct repair identities are supported'
+                                   % ARCHIVE_MAX_REPAIRS)
+                status, fill_cursor, verify_cursor = REPAIR_STATUS_FILLING, 0, 0
+                db.execute('INSERT INTO _archive_repairs VALUES (?,?,?,?,?,0)',
+                           (repair_id, backup_id, store_name, status, fill_cursor))
+
+        target = self.stores[store_name]
+        sources = [self.stores[name] for name in other_names]
+        block = ARCHIVE_BLOCK_SIZE
+        # One block costs two source reads plus one target write, all bounded
+        # by the block size, so 3 * block_size always fits in the minimum limit.
+        unit_cost = 3 * block
+        processed = 0
+
+        while processed + unit_cost <= limit:
+            with self._index(write=True) as db:
+                row = db.execute(
+                    'SELECT status, fill_cursor, verify_cursor FROM _archive_repairs '
+                    'WHERE repair_id=?', (repair_id,)).fetchone()
+                status, fill_cursor, verify_cursor = row
+                if status == REPAIR_STATUS_COMPLETE:
+                    return processed, True
+                if status == REPAIR_STATUS_FILLING:
+                    if fill_cursor >= unit_count:
+                        db.execute('UPDATE _archive_repairs SET status=? WHERE repair_id=?',
+                                   (REPAIR_STATUS_VERIFYING, repair_id))
+                        status = REPAIR_STATUS_VERIFYING
+                    else:
+                        seq = fill_cursor
+                        expected = db.execute(
+                            'SELECT key, length, digest FROM _archive_blocks '
+                            'WHERE backup_id=? AND store_name=? AND seq=?',
+                            (backup_id, store_name, seq)).fetchone()
+                        source_meta = [db.execute(
+                            'SELECT key, length FROM _archive_blocks '
+                            'WHERE backup_id=? AND store_name=? AND seq=?',
+                            (backup_id, name, seq)).fetchone() for name in other_names]
+            if status == REPAIR_STATUS_FILLING:
+                key, wanted_len, wanted_digest = expected
+                reads = []
+                for index, source in enumerate(sources):
+                    source_key, _source_len = source_meta[index]
+                    data = source.get(backup_id, source_key)
+                    processed += len(data)
+                    reads.append(data)
+                # XOR over the full stripe width, then trim to the replaced
+                # disk's own stored length: a full target can be rebuilt even
+                # when one of its two sources is a shorter (tail) block.
+                rebuilt = _xor_bytes(reads[0], reads[1], block)[:wanted_len]
+                if len(rebuilt) != wanted_len or hashlib.sha256(rebuilt).hexdigest() != wanted_digest:
+                    raise ValueError('repaired block %d of %r failed verification'
+                                     % (seq, backup_id))
+                target.put(backup_id, key, rebuilt)
+                processed += len(rebuilt)
+                with self._index(write=True) as db:
+                    db.execute('UPDATE _archive_repairs SET fill_cursor=? WHERE repair_id=?',
+                               (seq + 1, repair_id))
+                continue
+
+            # Verifying phase: read the replaced disk back and compare against
+            # the index.  A single bad block sends the job back through fill.
+            with self._index(write=True) as db:
+                if verify_cursor >= unit_count:
+                    db.execute('UPDATE _archive_repairs SET status=? WHERE repair_id=?',
+                               (REPAIR_STATUS_COMPLETE, repair_id))
+                    return processed, True
+                seq = verify_cursor
+                key, wanted_len, wanted_digest = db.execute(
+                    'SELECT key, length, digest FROM _archive_blocks '
+                    'WHERE backup_id=? AND store_name=? AND seq=?',
+                    (backup_id, store_name, seq)).fetchone()
+            try:
+                data = target.get(backup_id, key)
+            except KeyError:
+                data = None
+            else:
+                processed += len(data)
+            good = data is not None and len(data) == wanted_len \
+                and hashlib.sha256(data).hexdigest() == wanted_digest
+            with self._index(write=True) as db:
+                if good:
+                    db.execute('UPDATE _archive_repairs SET verify_cursor=? WHERE repair_id=?',
+                               (seq + 1, repair_id))
+                else:
+                    db.execute(
+                        'UPDATE _archive_repairs SET status=?, fill_cursor=?, verify_cursor=0 '
+                        'WHERE repair_id=?',
+                        (REPAIR_STATUS_FILLING, seq, repair_id))
+
+        with self._index() as db:
+            final_status = db.execute(
+                'SELECT status FROM _archive_repairs WHERE repair_id=?',
+                (repair_id,)).fetchone()[0]
+        return processed, final_status == REPAIR_STATUS_COMPLETE

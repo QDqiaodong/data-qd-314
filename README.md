@@ -43,6 +43,25 @@ python3 -B -m unittest test_backend_pool -v
 
 `on_commit(operation, revision)` runs after each persisted step (`operation='advance'`, passing that step's `ready_revision`) and after a completed switch (`operation='switch'`, passing the handoff revision), with no lock held. The operator may exit the process inside it. A new process without a callback simply constructs `LiveTransfer` against the same two files, calls `begin()` to reattach, and continues with `advance()` / `switch()`; every state transition in the protocol is crash-recoverable and reads keep going to the correct side in the meantime. After the cutover, `Catalog.resolve` on the target shows the tenant's real configuration, while the source keeps its handoff-era revision.
 
+## Three-disk erasure-coded configuration archive
+
+`BackupArchive(index_path, stores)` keeps a tenant's captured configuration graph on three independent disks so that losing any one of them still permits an exact recovery. `index_path` is a standalone local SQLite file holding only metadata (layout, block lengths, SHA-256 digests and save/repair progress); the configuration body and every coded block live exclusively on the three stores. Each store implements `get(backup_id, key) -> bytes` (missing block raises `KeyError`, an inaccessible disk raises `OSError`) and `put(backup_id, key, data)` with atomic same-key replacement; a `put` may raise `OSError` after the block actually landed, and reads may return wrong bytes of the correct length.
+
+The body (the exact ASCII JSON encoding used by `Snapshot.digest`) is split into two data shards and one XOR parity stripe set in blocks of at most 256 bytes. Any single shard is rebuilt from the other two, and every block is accepted only when its length and SHA-256 digest match the index — the observed length alone is never treated as proof of integrity. The sum of block bytes for one archive on any one disk is always at most `2 * ceil(N/3)` where `N` is the body length, including blocks left behind by an interrupted save or refill.
+
+- `save(backup_id, snapshot)` returns `True` for the first completed save and `False` for a replay of an already completed, identical archive without touching the disks. A registered identity presented with different content raises `Conflict`; malformed shapes, duplicate keys, dangling references or graphs over 128 services/routes raise `ValueError`. An `OSError` from a store is reported unchanged while the identity and every landed block are retained, so retrying the same snapshot resumes and finishes; an unfinished archive answers `restore` with `KeyError`. One index accepts at most 8 distinct backup identities.
+- `restore(backup_id, catalog)` verifies the readable blocks, reconstructs any shard whose disk is inaccessible, missing or returning corrupted content, checks the rebuilt body's SHA-256 digest and only then calls `Catalog.install`, preserving its same-content replay and different-content conflict semantics. If a complete, verifiable body cannot be rebuilt it raises `ValueError` and the destination catalog is untouched. Two failed disks may be refused; recovery is still allowed when the remaining blocks verify.
+- `repair(backup_id, store_name, repair_id, limit)` refills one replaced empty disk in bounded, resumable calls of `limit` bytes (an integer 1024–16384, booleans rejected). It writes only the replaced disk's blocks; the two unchanged disks are read but never modified and stay available to an independently opened `restore` throughout. It returns `(processed, complete)` counting only bytes actually returned by `get` and handed to `put` during that call (repeated I/O counts repeatedly; index operations do not). A new `repair_id` is required for each disk replacement; reusing the same identity after a process restart resumes with the same parameters (limits may change between calls), and a completed replay returns `(0, True)`. One index accepts at most 24 distinct repair identities, and one backup supports at most one active repair at a time; identity/parameter misuse raises `Conflict`, unknown backup or disk raises `KeyError`.
+
+The full narrative (a save that lands one block before failing, retried completion, per-disk capacity accounting, equal-length corruption recovery, all-disks-down rejection, then an empty-disk replacement repaired in 1024-byte increments across a reopened index including a put that lands without returning, mid-repair independent restores and replay with zero block I/O) is executable as:
+
+```sh
+python3 -B archive_demo.py
+python3 -B -m unittest test_backup_archive -v
+```
+
+`archive_demo.py` includes a local directory-backed disk fixture (`DiskStore`) implementing the store protocol with byte counters, an offline switch, equal-length corruption injection and put hooks that fail after a durable write.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The sample transfers a synthetic deployment graph between two temporary databases and deliberately submits a graph with a missing tenant-local reference.
@@ -55,12 +74,14 @@ python3 -m venv .venv
 .venv/bin/python -B pool_demo.py
 ```
 
-`python -B -m unittest -v` discovers both `test_tenant_transfer.py` (static,
-snapshot and live-migration regressions) and `test_backend_pool.py`
-(BackendPool rules plus cross-process drain/recovery scenarios). The static
-sample transfers a synthetic deployment graph between two temporary
-databases and deliberately submits a graph with a missing tenant-local
-reference; `pool_demo.py` prints the shared-backend narrative described
+`python -B -m unittest -v` discovers the static, snapshot and live-migration
+regressions in `test_tenant_transfer.py`, the BackendPool rules and
+cross-process drain/recovery scenarios in `test_backend_pool.py`, the wave
+rollout rules in `test_wave_rollout.py` and the three-disk archive rules in
+`test_backup_archive.py`. The static sample transfers a synthetic deployment
+graph between two temporary databases and deliberately submits a graph with a
+missing tenant-local reference; `pool_demo.py` prints the shared-backend
+narrative and `archive_demo.py` the erasure-coded archive narrative described
 above.
 
 Expected demonstration output
